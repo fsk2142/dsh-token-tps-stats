@@ -284,6 +284,38 @@ describe("进行中的输出来自当前快照", () => {
     pushSnapshot(entry, snapshot("替换"), 1_400);
     expect(entry.steps.rows(1)[0]?.outputTokens).toBe(2);
   });
+
+  it("含工具调用的结算步骤不污染后续可见文本校准", () => {
+    const entry = createSessionStream("A");
+    pushSnapshot(entry, null, 1_000);
+    pushSnapshot(entry, snapshot("中".repeat(100)), 1_100);
+    pushNodes(entry, [{
+      kind: "assistant",
+      turn: 1,
+      step: 1,
+      usage: { outputTokens: 120 },
+      blocks: [
+        { kind: "text", text: "中".repeat(100) },
+        { kind: "tool-call", callId: "call-1", name: "read", argsRaw: "{}" },
+      ],
+    }]);
+    expect(entry.calibrator.scale()).toBe(1);
+
+    pushSnapshot(entry, { turn: 1, step: 2, blocks: [{ kind: "text", text: "新".repeat(100) }] }, 2_000);
+    expect(entry.steps.rows(2).find((row) => row.running)?.outputTokens).toBe(100);
+  });
+
+  it("结算 usage 更正后重新校准，且同值不重复累计", () => {
+    const entry = createSessionStream("A");
+    pushSnapshot(entry, null, 1_000);
+    pushSnapshot(entry, snapshot("中".repeat(100)), 1_100);
+    pushNodes(entry, [{ kind: "assistant", turn: 1, step: 1, usage: { outputTokens: 50 } }]);
+    const first = entry.calibrator.scale();
+    pushNodes(entry, [{ kind: "assistant", turn: 1, step: 1, usage: { outputTokens: 50 } }]);
+    expect(entry.calibrator.scale()).toBe(first);
+    pushNodes(entry, [{ kind: "assistant", turn: 1, step: 1, usage: { outputTokens: 80 } }]);
+    expect(entry.calibrator.scale()).toBeGreaterThan(first);
+  });
 });
 
 describe("generationMs：速度在步结束后也要留住（2026-11-13 用户反馈）", () => {

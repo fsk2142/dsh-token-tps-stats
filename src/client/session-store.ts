@@ -2,6 +2,7 @@
 import { newTextSince, streamKeyOf, type ProgressBaseline } from "./progress";
 import { observeOutputEvents, type SessionEventSource } from "./session-events";
 import { createStepHistory, type StepHistory } from "./step-history";
+import { createTokenCalibrator, type TokenCalibrator } from "./token-calibrator";
 import { createTpsHistory, TPS_SAMPLE_MS, type TpsHistory } from "./tps-history";
 import { countChars, createTpsMeter, tokensOf, type TpsMeter } from "./tps-meter";
 
@@ -19,9 +20,11 @@ export interface SessionStream {
   readonly meter: TpsMeter;
   readonly history: TpsHistory;
   readonly steps: StepHistory;
+  readonly calibrator: TokenCalibrator;
   baseline?: ProgressBaseline;
   sampledAt?: number;
   lastStep?: string;
+  /** 当前运行步的原始（未校准）估算 token 数，供校准器与已结算用量比对。 */
   runningTokens?: number;
   /** live 订阅是否已建立（只用于「页面隐藏时要不要推快照」这类判断）。 */
   liveEvents: boolean;
@@ -36,7 +39,14 @@ export interface SessionStream {
 }
 
 export function createSessionStream(sessionKey: string | undefined): SessionStream {
-  return { sessionKey, meter: createTpsMeter(), history: createTpsHistory(), steps: createStepHistory(), liveEvents: false };
+  return {
+    sessionKey,
+    meter: createTpsMeter(),
+    history: createTpsHistory(),
+    steps: createStepHistory(),
+    calibrator: createTokenCalibrator(),
+    liveEvents: false,
+  };
 }
 
 /**
@@ -92,7 +102,8 @@ export function observeSessionSpeed(
          * 而 `push` 里用的是宿主 `event.time`，两者不能混。
          */
         entry.lastLiveAt = receivedAt;
-        if (entry.meter.push(batch.tokens, batch.at, receivedAt, batch.from)) entry.wake?.();
+        const scaled = batch.tokens * entry.calibrator.scale();
+        if (entry.meter.push(scaled, batch.at, receivedAt, batch.from)) entry.wake?.();
       });
       entry.liveEvents = true;
     } catch (error: unknown) {
@@ -145,7 +156,9 @@ export function pushSnapshot(entry: SessionStream, partial: unknown, at: number)
   entry.runningTokens = appendOnly
     ? (entry.runningTokens ?? 0) + tokens
     : freshStep ? tokens : estimateTokens(baseline.texts);
-  entry.steps.setRunning(shape.turn, shape.step, entry.runningTokens);
+  entry.calibrator.recordEstimate(shape.turn, shape.step, entry.runningTokens);
+  const scale = entry.calibrator.scale();
+  entry.steps.setRunning(shape.turn, shape.step, entry.runningTokens * scale);
   if (tokens <= 0) return false;
 
   const sameStep = previousAt !== undefined && previous?.stream === stream;
@@ -161,11 +174,16 @@ export function pushSnapshot(entry: SessionStream, partial: unknown, at: number)
    * 才让位；否则快照照推。两者不会重复计数 —— live 在供数时快照被跳过，
    * live 停供后快照接管。
    */
-  if (!liveChannelHealthy(entry, at) && entry.meter.push(tokens, at, at, sameStep ? previousAt : at)) entry.wake?.();
+  if (!liveChannelHealthy(entry, at) && entry.meter.push(tokens * scale, at, at, sameStep ? previousAt : at)) {
+    entry.wake?.();
+  }
   return true;
 }
 
 /** Reuse DSH's immutable snapshot. The table parses it only when read. */
 export function pushNodes(entry: SessionStream, nodes: unknown): void {
-  if (Array.isArray(nodes)) entry.steps.setCompleted(nodes);
+  if (Array.isArray(nodes)) {
+    entry.calibrator.observeCompleted(nodes);
+    entry.steps.setCompleted(nodes);
+  }
 }

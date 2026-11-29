@@ -31,6 +31,12 @@ export interface ChartAnchor {
   readonly bottom: number;
 }
 
+/** 胶囊 DOM 元素的最小接口。 */
+export interface PillElementLike {
+  getBoundingClientRect(): ChartAnchor;
+  focus?(): void;
+}
+
 /** 弹层当前在看哪一块（左上角的两个标签页）。 */
 export type ChartTab = "time" | "steps";
 
@@ -67,25 +73,33 @@ const INITIAL: ChartState = {
 let state: ChartState = INITIAL;
 
 /**
- * 胶囊的 DOM 元素（由胶囊挂载时登记）。
+ * 胶囊的 DOM 元素（按会话保存）。
  *
  * 为什么存元素而不只存打开那一刻的矩形：用户可能在弹层开着时**滚动**或拖动窗口，
  * 胶囊的位置会变。存着元素就能在每次重画时读一次**当前**矩形（读自己的元素是允许的），
  * 弹层跟着胶囊走，而不是钉在打开时的旧位置上。
  *
- * 也用来**收回焦点**（见 {@link focusPillElement}）：弹层是 `role="dialog"`，
- * 关闭后焦点必须回到打开它的那个控件，否则键盘用户就「失联」了。
+ * 按会话分开存，分屏下两个胶囊不会互相覆盖；关闭后焦点也能回到真正打开弹层的那一个。
  */
-let pillElement: { getBoundingClientRect(): ChartAnchor; focus?(): void } | undefined;
+const pillElements = new Map<SessionStream | undefined, PillElementLike>();
 
 /**
- * 登记/注销胶囊元素。
+ * 登记/注销指定会话的胶囊元素。
  * @param element - 胶囊的 DOM 元素；`undefined` 表示卸载。
+ * @param stream - 元素所属会话；省略时用于旧调用方的单实例兜底。
  */
-export function setPillElement(
-  element: { getBoundingClientRect(): ChartAnchor; focus?(): void } | undefined,
-): void {
-  pillElement = element;
+export function setPillElement(element: PillElementLike | undefined, stream?: SessionStream): void {
+  if (element === undefined) pillElements.delete(stream);
+  else pillElements.set(stream, element);
+}
+
+/**
+ * 仅当指定会话当前登记的是该元素时才注销，防止多实例/分屏下旧胶囊卸载误清新胶囊。
+ * @param element - 正在卸载的胶囊元素。
+ * @param stream - 元素所属会话。
+ */
+export function clearPillElement(element: PillElementLike | undefined, stream?: SessionStream): void {
+  if (element !== undefined && pillElements.get(stream) === element) pillElements.delete(stream);
 }
 
 /**
@@ -96,8 +110,8 @@ export function setPillElement(
  *
  * 元素已卸载、或宿主元素没有 `focus` 时是空操作。
  */
-export function focusPillElement(): void {
-  const element = pillElement;
+export function focusPillElement(stream?: SessionStream): void {
+  const element = pillElements.get(stream);
   if (element === undefined || typeof element.focus !== "function") return;
   try {
     element.focus();
@@ -110,8 +124,8 @@ export function focusPillElement(): void {
  * 读胶囊**当前**的屏幕矩形。
  * @returns 矩形；胶囊还没挂上或已卸载时 `undefined`。
  */
-export function readPillRect(): ChartAnchor | undefined {
-  const element = pillElement;
+export function readPillRect(stream?: SessionStream): ChartAnchor | undefined {
+  const element = pillElements.get(stream);
   if (element === undefined) return undefined;
   try {
     return element.getBoundingClientRect();
@@ -152,15 +166,22 @@ export function subscribeChart(listener: () => void): () => void {
 /**
  * 开/关弹层（点胶囊）。
  *
+ * 多会话分屏场景下，若弹层已打开但点的是**另一个会话**的胶囊，直接切换到新会话与新锚点，
+ * 而不是先关掉让用户再点第二次。
+ *
  * 关的时候顺手把锚点与所属会话丢掉 —— 留着会让下次打开前的一帧（如果正好在渲染）
  * 用旧位置/旧会话。
  * @param anchor - 胶囊当前的屏幕矩形；`undefined` 表示这次是关。
  * @param stream - 点的是哪个会话的胶囊（弹层据此读那一份历史）。
  */
 export function toggleChart(anchor?: ChartAnchor, stream?: SessionStream): void {
-  state = state.open
-    ? { ...state, open: false, anchor: undefined, stream: undefined }
-    : { ...state, open: true, anchor, stream };
+  if (state.open && stream !== undefined && state.stream !== undefined && state.stream !== stream) {
+    state = { ...state, open: true, anchor, stream };
+  } else {
+    state = state.open
+      ? { ...state, open: false, anchor: undefined, stream: undefined }
+      : { ...state, open: true, anchor, stream };
+  }
   emit();
 }
 
@@ -208,6 +229,6 @@ export function setChartSteps(steps: TpsStepRange): void {
  */
 export function resetChartStateForTests(): void {
   state = INITIAL;
-  pillElement = undefined;
+  pillElements.clear();
   listeners.clear();
 }

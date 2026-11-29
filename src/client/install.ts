@@ -86,6 +86,9 @@ let pillDispose: (() => void) | undefined;
  */
 let chartDispose: (() => void) | undefined;
 
+/** `slots.inject(...)` 自身返回的取消监听句柄（若有），防止槽位声明前卸载时残留回调。 */
+let injectDisposers: (() => void)[] = [];
+
 /**
  * 撤销显示胶囊。
  *
@@ -120,9 +123,18 @@ function disposeChart(): void {
 }
 
 /**
- * 释放本次注册产生的一切（两个槽位）。
+ * 释放本次注册产生的一切（`slots.inject` 监听与两个槽位）。
  */
 function releaseAll(): void {
+  const offs = injectDisposers;
+  injectDisposers = [];
+  for (const off of offs) {
+    try {
+      off();
+    } catch (error: unknown) {
+      console.error("[dsh-token-tps-stats] tps: slot inject dispose failed:", error);
+    }
+  }
   disposeChart();
   disposePill();
 }
@@ -176,7 +188,8 @@ function mountSlot(slots: SlotsLike, plan: SlotPlan): void {
   if (typeof slots.inject === "function") {
     // 声明在 → 立刻跑；声明没提交 → 等它提交后跑；声明重建 → 再跑一次。
     // 同样保持属性调用：`slots.inject` 内部也要 `this.ctx`。
-    slots.inject(plan.name, register);
+    const offInject = slots.inject(plan.name, register);
+    if (typeof offInject === "function") injectDisposers.push(offInject as () => void);
     return;
   }
   // 老宿主没有 `slots.inject`：退回直接注册，失败只损失这一格。

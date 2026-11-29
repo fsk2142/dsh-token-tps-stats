@@ -26,6 +26,8 @@ export interface DshWindow {
   readonly innerHeight: number;
   addEventListener(type: string, listener: (event: DshEvent) => void, capture?: boolean): void;
   removeEventListener(type: string, listener: (event: DshEvent) => void, capture?: boolean): void;
+  requestAnimationFrame?(callback: () => void): number;
+  cancelAnimationFrame?(id: number): void;
 }
 
 declare global {

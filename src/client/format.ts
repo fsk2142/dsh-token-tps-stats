@@ -74,7 +74,7 @@ export function formatRateWithUnit(value: number): string {
 export function formatTokens(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return "—";
   const rounded = Math.round(value);
-  return String(Math.round(rounded)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
 

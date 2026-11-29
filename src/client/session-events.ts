@@ -35,10 +35,63 @@ export function sessionEventSourceOf(service: unknown, sessionId: string): Sessi
 export interface OutputBatch {
   /** 这一批合并后的 token 数。 */
   readonly tokens: number;
-  /** 首片的源时间（区间起点）。 */
+  /** 首片的源时间（区间起点，已对齐到本地时钟域）。 */
   readonly from: number;
-  /** 末片的源时间（区间终点）。 */
+  /** 末片的源时间（区间终点，已对齐到本地时钟域）。 */
   readonly at: number;
+}
+
+/** 单批可接受的最大时钟偏差；超过它视为迟到/重放，不把旧输出搬到当前。 */
+const MAX_CLOCK_SKEW_MS = 15_000;
+/** 源时间大幅回退的容差；宿主事件带单调 seq，正常流不应出现。 */
+const SOURCE_REGRESSION_MS = 1_000;
+/** 本地接收间隔比源时间间隔多出这么多时，视为网络/主线程迟到包。 */
+const DELIVERY_DELAY_MS = 1_500;
+
+/**
+ * 把宿主时间域映射到浏览器时间域，同时保留批次内的真实区间跨度。
+ *
+ * 生产事件带单调 `seq`：旧 seq 直接判为迟到重放。没有 seq 的旧宿主则用源时间
+ * 单调性兜底。正向偏差不再等待三批确认，避免两步短输出在确认期归零；但超过
+ * {@link MAX_CLOCK_SKEW_MS} 的事件年龄一律拒绝。锁定后仍按每批 delta 重估，
+ * 时钟校正或长停顿不会留下永久陈旧偏移。
+ */
+function createClockAligner(): (
+  from: number,
+  at: number,
+  receivedAt: number,
+  seq?: number,
+) => { from: number; at: number } | undefined {
+  let offset = 0;
+  let lastSeq: number | undefined;
+  let lastSourceAt: number | undefined;
+  let lastReceivedAt: number | undefined;
+
+  return (from, at, receivedAt, seq) => {
+    if (![from, at, receivedAt].every(Number.isFinite) || from > at) return undefined;
+    if (seq !== undefined && lastSeq !== undefined && seq <= lastSeq) return undefined;
+
+    const delta = receivedAt - at;
+    if (Math.abs(delta) > MAX_CLOCK_SKEW_MS) return undefined;
+
+    const first = lastSourceAt === undefined || lastReceivedAt === undefined;
+    const sourceGap = lastSourceAt === undefined ? 0 : at - lastSourceAt;
+    const localGap = lastReceivedAt === undefined ? 0 : receivedAt - lastReceivedAt;
+    const regressed = sourceGap < -SOURCE_REGRESSION_MS;
+    if (regressed && seq === undefined) return undefined;
+
+    // seq 仍单调但源时间回退，视为宿主时钟校正；没有 seq 时已在上面拒绝。
+    const delayed = !first && !regressed && localGap - sourceGap > DELIVERY_DELAY_MS;
+    if (!delayed) offset = delta;
+
+    if (seq !== undefined) lastSeq = Math.max(lastSeq ?? seq, seq);
+    lastSourceAt = regressed ? at : Math.max(lastSourceAt ?? at, at);
+    lastReceivedAt = receivedAt;
+    const alignedAt = at + offset;
+    const alignedFrom = from + offset;
+    if (![alignedFrom, alignedAt].every(Number.isFinite)) return undefined;
+    return { from: alignedFrom, at: alignedAt };
+  };
 }
 
 /** Consume only new live appends. Initial history, reconnect snapshots and settlements can repeat chunks. */
@@ -48,6 +101,8 @@ export function observeOutputEvents(
 ): () => void {
   let revision = source.getSnapshot().revision;
   if (!Number.isSafeInteger(revision)) throw new TypeError("Unsupported DSH event source");
+  const alignClock = createClockAligner();
+  let lastSeq: number | undefined;
   return source.subscribe(() => {
     const { revision: next, change } = source.getSnapshot();
     const consecutive = next === revision + 1;
@@ -57,10 +112,14 @@ export function observeOutputEvents(
     let tokens = 0;
     let from: number | undefined;
     let at: number | undefined;
+    let batchSeq: number | undefined;
     for (const raw of change.entries) {
       const entry = raw as {
         type?: unknown;
-        event?: { type?: unknown; time?: unknown; data?: { chunk?: { type?: unknown; text?: unknown } } };
+        event?: {
+          type?: unknown; time?: unknown; seq?: unknown;
+          data?: { chunk?: { type?: unknown; text?: unknown } };
+        };
       } | null;
       const event = entry?.event;
       if (entry?.type !== "transient" || event?.type !== "assistant/live-chunk") continue;
@@ -68,12 +127,25 @@ export function observeOutputEvents(
       if (chunk?.type !== "text-delta" && chunk?.type !== "reasoning-delta") continue;
       if (typeof chunk.text !== "string" || chunk.text === "") continue;
       const time = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : undefined;
+      const seq = typeof event.seq === "number" && Number.isSafeInteger(event.seq) && event.seq >= 0
+        ? event.seq
+        : undefined;
+      if (seq !== undefined && lastSeq !== undefined && seq <= lastSeq) continue;
       tokens += tokensOf(countChars(chunk.text));
+      if (seq !== undefined) {
+        lastSeq = Math.max(lastSeq ?? seq, seq);
+        batchSeq = Math.max(batchSeq ?? seq, seq);
+      }
       if (time === undefined) continue;
       if (from === undefined || time < from) from = time;
       if (at === undefined || time > at) at = time;
     }
     if (tokens <= 0) return;
-    onBatch({ tokens, from: from ?? receivedAt, at: at ?? receivedAt }, receivedAt);
+    const aligned =
+      from !== undefined && at !== undefined
+        ? alignClock(from, at, receivedAt, batchSeq)
+        : { from: receivedAt, at: receivedAt };
+    if (aligned === undefined) return;
+    onBatch({ tokens, from: aligned.from, at: aligned.at }, receivedAt);
   });
 }

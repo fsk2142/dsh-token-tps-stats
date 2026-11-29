@@ -2,7 +2,16 @@
 
 import { createElement, useEffect, useRef, useState, type ReactElement } from "react";
 
-import { closeChart, getChartState, setPillElement, subscribeChart, toggleChart, type ChartAnchor } from "./chart-store";
+import {
+  clearPillElement,
+  closeChart,
+  getChartState,
+  setPillElement,
+  subscribeChart,
+  toggleChart,
+  type ChartAnchor,
+  type PillElementLike,
+} from "./chart-store";
 import { formatRate } from "./format";
 import { pillAriaOf, pillLabelOf } from "./label";
 import type { SessionEventSourceFor } from "./session-events";
@@ -13,24 +22,14 @@ import { PILL_ATTRIBUTE } from "./dom-attributes";
 export { formatRate };
 
 /**
- * 登记胶囊元素进状态仓库（`ref` 回调）。
- *
- * 必须是**模块级常量**：写在内联箭头函数里，每次渲染都是新引用，
- * React 会先 `ref(null)` 再 `ref(node)` —— 中间那一瞬仓库里是空引用，
- * 弹层若正好在这一帧重画，位置就丢了。
- * @param element - React 给的 DOM 元素；卸载时是 `null`。
+ * 把未知元素收窄为胶囊元素接口。
  */
-function registerPillElement(element: unknown): void {
-  if (element === null || element === undefined) {
-    setPillElement(undefined);
-    return;
-  }
+function asPillElement(element: unknown): PillElementLike | undefined {
+  if (element === null || element === undefined) return undefined;
   const candidate = element as { getBoundingClientRect?: () => ChartAnchor; focus?: () => void };
-  setPillElement(
-    typeof candidate.getBoundingClientRect === "function"
-      ? (candidate as { getBoundingClientRect(): ChartAnchor; focus?(): void })
-      : undefined,
-  );
+  return typeof candidate.getBoundingClientRect === "function"
+    ? (candidate as PillElementLike)
+    : undefined;
 }
 
 /**
@@ -134,7 +133,10 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
   const { sessionKey } = props;
   const [entry] = useState(() => createSessionStream(sessionKey));
   const [value, setValue] = useState(0);
-  const [expanded, setExpanded] = useState(() => getChartState().open);
+  const [expanded, setExpanded] = useState(() => {
+    const chart = getChartState();
+    return chart.open && chart.stream === entry;
+  });
   const label = pillLabelOf(value, formatRate);
   type ChatSnapshot = { legacy?: { partial?: unknown; nodes?: unknown } };
   const useChat = typeof props.useChat === "function"
@@ -155,6 +157,19 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
   const sourceFor = useRef(props.tpsEventSourceFor);
   sourceFor.current = props.tpsEventSourceFor;
 
+  // 实例级稳定 ref 回调：挂载时登记、卸载时只清理自己登记过的元素，避免多实例下互清。
+  const ownNode = useRef<PillElementLike | undefined>(undefined);
+  const bindPillRef = useRef((element: unknown) => {
+    const resolved = asPillElement(element);
+    if (resolved !== undefined) {
+      ownNode.current = resolved;
+      setPillElement(resolved, entry);
+    } else {
+      clearPillElement(ownNode.current, entry);
+      ownNode.current = undefined;
+    }
+  });
+
   useEffect(() => {
     let source;
     try {
@@ -162,7 +177,12 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
     } catch (error: unknown) {
       console.debug("[dsh-token-tps-stats] session feed unavailable", error);
     }
-    const stop = observeSessionSpeed(entry, source, setValue);
+    // 胶囊只渲染整数读数：按取整后的整数去重，避免平稳输出时每秒 10 次无效重渲染。
+    const onReading = (next: number): void => {
+      const rounded = Number.isFinite(next) && next > 0 ? Math.round(next) : 0;
+      setValue((prev) => (prev === rounded ? prev : rounded));
+    };
+    const stop = observeSessionSpeed(entry, source, onReading);
     const onVisibility = (): void => resetSnapshotBaseline(entry);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
@@ -180,8 +200,15 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
 
   useEffect(() => pushNodes(entry, nodes), [entry, nodes]);
 
-  /** 订阅弹层的开关（只为了给按钮刷 `aria-expanded`）。 */
-  useEffect(() => subscribeChart(() => setExpanded(getChartState().open)), []);
+  /** 订阅弹层的开关（只为了给当前会话自己的按钮刷 `aria-expanded`）。 */
+  useEffect(
+    () =>
+      subscribeChart(() => {
+        const chart = getChartState();
+        setExpanded(chart.open && chart.stream === entry);
+      }),
+    [entry],
+  );
 
   /**
    * 胶囊自己的屏幕矩形（作为弹层的锚点）。
@@ -192,8 +219,9 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
    * @returns 矩形；拿不到时 `undefined`（弹层退回贴左下角）。
    */
   const anchorOf = (event: { currentTarget: unknown }): ChartAnchor | undefined => {
-    const element = event.currentTarget as { getBoundingClientRect?: () => ChartAnchor } | null;
-    if (typeof element?.getBoundingClientRect !== "function") return undefined;
+    const element = asPillElement(event.currentTarget);
+    if (element === undefined) return undefined;
+    setPillElement(element, entry);
     const rect = element.getBoundingClientRect();
     return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
   };
@@ -210,7 +238,7 @@ function SessionPill(props: TpsPillProps & { sessionKey?: string }): unknown {
          * 登记自己的 DOM 元素：弹层开着时用户滚动/拖窗口，胶囊位置会变，
          * 弹层每次重画都读一次**当前**矩形，跟着胶囊走而不是钉在旧位置。
          */
-        ref: registerPillElement,
+        ref: bindPillRef.current,
         style: PILL_STYLE,
         title: expanded ? "点击收起 TPS 变化曲线" : "点击查看 TPS 变化曲线",
         "aria-expanded": expanded,

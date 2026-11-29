@@ -183,6 +183,27 @@ describe("槽位注册：先注入声明，再注册", () => {
     expect(log.map((row) => row.id)).toEqual(["token-tps-stats", "token-tps-stats-chart"]);
   });
 
+  it("releaseAll 会取消两个 slots.inject 监听", () => {
+    const disposed: string[] = [];
+    let release: (() => void) | undefined;
+    const slots = {
+      register: () => () => {},
+      inject(key: string, _callback: () => unknown) {
+        return () => { disposed.push(key); };
+      },
+    };
+    const ctx = {
+      inject(_names: readonly string[], callback: (scoped: unknown) => unknown) {
+        release = callback({ slots } as never) as () => void;
+        return release;
+      },
+    };
+    installTpsPill(ctx as never);
+    expect(disposed).toEqual([]);
+    release?.();
+    expect(disposed).toEqual(["conversation.composer.dock", "shell.overlay"]);
+  });
+
   it("拿不到 `ctx.inject` 时安静跳过（不抛）", () => {
     expect(() => installTpsPill({} as never)).not.toThrow();
   });

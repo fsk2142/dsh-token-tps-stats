@@ -13,29 +13,37 @@ const CJK_CHARS_PER_TOKEN = 1.0;
  */
 const OTHER_CHARS_PER_TOKEN = 4.2;
 
-/** 判断一个字符是否属于 CJK（含全角标点，它们同样 1 字 1 token）。 */
+/** 判断一个字符是否属于 CJK（含全角标点与扩展 B–F，它们同样 1 字 1 token）。 */
 function isCjk(codePoint: number): boolean {
   return (
     (codePoint >= 0x2e80 && codePoint <= 0x9fff) || // CJK 部首、假名、汉字
     (codePoint >= 0xac00 && codePoint <= 0xd7af) || // 韩文音节
     (codePoint >= 0xf900 && codePoint <= 0xfaff) || // CJK 兼容汉字
-    (codePoint >= 0xff00 && codePoint <= 0xffef) // 全角标点
+    (codePoint >= 0xff00 && codePoint <= 0xffef) || // 全角标点
+    (codePoint >= 0x20000 && codePoint <= 0x2fa1f) // CJK 扩展 B–F 及兼容补充
   );
 }
 
 /**
  * 把一段文本分成 CJK 与其它字符的数量。
  *
- * 用**码位**而不是 `length`：`length` 会把 emoji 与部分汉字算成两个（UTF-16 代理对），
- * 而按码位循环更接近分词器看到的东西。
+ * 按 UTF-16 索引遍历并手工合成代理对码位：既避免 `length` 把 emoji / 扩展汉字算成两个，
+ * 也避免 `for (const char of text)` 为每个字符分配临时子串。
  * @param text - 增量文本。
  * @returns 两类字符的计数。
  */
 export function countChars(text: string): { cjk: number; other: number } {
   let cjk = 0;
   let other = 0;
-  for (const char of text) {
-    const codePoint = char.codePointAt(0) ?? 0;
+  for (let i = 0; i < text.length; i += 1) {
+    let codePoint = text.charCodeAt(i);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        codePoint = ((codePoint - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
     if (isCjk(codePoint)) cjk += 1;
     else other += 1;
   }
@@ -110,10 +118,20 @@ export function createTpsMeter(): TpsMeter {
 
   return {
     push(tokens, at, receivedAt = at, from = at) {
-      if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(at) || !Number.isFinite(receivedAt)) return false;
+      if (
+        !Number.isFinite(tokens) ||
+        tokens <= 0 ||
+        !Number.isFinite(at) ||
+        !Number.isFinite(receivedAt) ||
+        !Number.isFinite(from) ||
+        from > at
+      ) {
+        return false;
+      }
       const now = Math.max(receivedAt, updatedAt);
       const end = Math.min(at, now);
-      const span = (end - from) / 1_000;
+      // 区间跨度使用源时间差 (at - from)，避免宿主时钟超前被夹断到 now 时导致 span < 0 退化为点冲激。
+      const span = (at - from) / 1_000;
       const previous = readingAt(now);
       let contribution: FilterState;
       if (span > 0) {
