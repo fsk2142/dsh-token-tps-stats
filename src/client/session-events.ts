@@ -53,8 +53,11 @@ const DELIVERY_DELAY_MS = 1_500;
  *
  * 生产事件带单调 `seq`：旧 seq 直接判为迟到重放。没有 seq 的旧宿主则用源时间
  * 单调性兜底。正向偏差不再等待三批确认，避免两步短输出在确认期归零；但超过
- * {@link MAX_CLOCK_SKEW_MS} 的事件年龄一律拒绝。锁定后仍按每批 delta 重估，
- * 时钟校正或长停顿不会留下永久陈旧偏移。
+ * {@link MAX_CLOCK_SKEW_MS} 的事件年龄一律拒绝。
+ *
+ * 迟到包判断同时比对 `delta - offset`（相对已建立时钟偏移的滞后量），且迟到包
+ * 不覆盖准点基线（`lastSourceAt`/`lastReceivedAt`），防止多批连续积压里的第 2 批
+ * 劫持 `offset` 把陈旧积压搬到当前时刻。
  */
 function createClockAligner(): (
   from: number,
@@ -81,12 +84,17 @@ function createClockAligner(): (
     if (regressed && seq === undefined) return undefined;
 
     // seq 仍单调但源时间回退，视为宿主时钟校正；没有 seq 时已在上面拒绝。
-    const delayed = !first && !regressed && localGap - sourceGap > DELIVERY_DELAY_MS;
-    if (!delayed) offset = delta;
+    const delayed =
+      !first &&
+      !regressed &&
+      (delta - offset > DELIVERY_DELAY_MS || localGap - sourceGap > DELIVERY_DELAY_MS);
+    if (!delayed) {
+      offset = delta;
+      lastSourceAt = regressed ? at : Math.max(lastSourceAt ?? at, at);
+      lastReceivedAt = receivedAt;
+    }
 
     if (seq !== undefined) lastSeq = Math.max(lastSeq ?? seq, seq);
-    lastSourceAt = regressed ? at : Math.max(lastSourceAt ?? at, at);
-    lastReceivedAt = receivedAt;
     const alignedAt = at + offset;
     const alignedFrom = from + offset;
     if (![alignedFrom, alignedAt].every(Number.isFinite)) return undefined;
@@ -113,6 +121,7 @@ export function observeOutputEvents(
     let from: number | undefined;
     let at: number | undefined;
     let batchSeq: number | undefined;
+    let batchSeenSeq = lastSeq;
     for (const raw of change.entries) {
       const entry = raw as {
         type?: unknown;
@@ -130,10 +139,10 @@ export function observeOutputEvents(
       const seq = typeof event.seq === "number" && Number.isSafeInteger(event.seq) && event.seq >= 0
         ? event.seq
         : undefined;
-      if (seq !== undefined && lastSeq !== undefined && seq <= lastSeq) continue;
+      if (seq !== undefined && batchSeenSeq !== undefined && seq <= batchSeenSeq) continue;
       tokens += tokensOf(countChars(chunk.text));
       if (seq !== undefined) {
-        lastSeq = Math.max(lastSeq ?? seq, seq);
+        batchSeenSeq = Math.max(batchSeenSeq ?? seq, seq);
         batchSeq = Math.max(batchSeq ?? seq, seq);
       }
       if (time === undefined) continue;
@@ -146,6 +155,7 @@ export function observeOutputEvents(
         ? alignClock(from, at, receivedAt, batchSeq)
         : { from: receivedAt, at: receivedAt };
     if (aligned === undefined) return;
+    if (batchSeenSeq !== undefined) lastSeq = batchSeenSeq;
     onBatch({ tokens, from: aligned.from, at: aligned.at }, receivedAt);
   });
 }

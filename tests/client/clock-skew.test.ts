@@ -104,6 +104,46 @@ describe("宿主-浏览器时钟偏差防护", () => {
     stop();
   });
 
+  it("连续多批迟到积压包不会由第 2 批劫持 offset 把旧积压搬到当前", () => {
+    vi.useFakeTimers();
+    const { source, emit } = createSource();
+    const meter = createTpsMeter();
+    const stop = observeOutputEvents(source, (batch, receivedAt) => {
+      meter.push(batch.tokens, batch.at, receivedAt, batch.from);
+    });
+
+    // 先建立正常准点基线（offset = 0）
+    vi.setSystemTime(base + 1_000);
+    emit([{ time: base + 1_000, text: "中".repeat(10) }], [1]);
+
+    // 标签页卡顿 3 秒后，连续两个回调吐出 3 秒前的旧积压（各 100 token）
+    vi.setSystemTime(base + 4_000);
+    emit([{ time: base + 1_100, text: "中".repeat(100) }], [2]);
+    vi.setSystemTime(base + 4_050);
+    emit([{ time: base + 1_200, text: "中".repeat(100) }], [3]);
+
+    // 两批积压都应保持 ~2.85s 迟到衰减，而不是被第 2 批改写 offset 后冲出假尖峰
+    expect(meter.reading(base + 4_150)).toBeLessThan(15);
+    stop();
+  });
+
+  it("被时钟对齐器拒绝的异常超前 seq 不会阻断后续正常批次", () => {
+    vi.useFakeTimers();
+    const { source, emit } = createSource();
+    const batches: number[] = [];
+    const stop = observeOutputEvents(source, (batch) => batches.push(batch.tokens));
+
+    vi.setSystemTime(base + 60_000);
+    // 严重过期的异常包携带高 seq（999），被 alignClock 拒绝，不应污染 lastSeq
+    emit([{ time: base + 1_000, text: "中".repeat(50) }], [999]);
+    expect(batches).toEqual([]);
+
+    vi.setSystemTime(base + 60_100);
+    emit([{ time: base + 60_100, text: "中".repeat(10) }], [10]);
+    expect(batches).toEqual([10]);
+    stop();
+  });
+
   it("同一 append 批次混入旧 seq 时只计新条目", () => {
     vi.useFakeTimers();
     vi.setSystemTime(base);

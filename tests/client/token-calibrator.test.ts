@@ -50,6 +50,29 @@ describe("在线 Token 系数自适应校准", () => {
     expect(calibrator.scale()).toBe(1);
   });
 
+  it("修订快照补出 tool-call 或把 usage 更正到非法范围时，撤销旧样本", () => {
+    const calibrator = createTokenCalibrator();
+    calibrator.recordEstimate(1, 1, 100);
+    calibrator.observeCompleted([assistantNode(1, 1, 65)]);
+    expect(calibrator.scale()).toBeLessThan(1);
+
+    // 修订后该步补出了 tool-call 块，应撤回样本回到 1.0
+    calibrator.observeCompleted([
+      assistantNode(1, 1, 65, [
+        { kind: "text", text: "可见正文" },
+        { kind: "tool-call", callId: "call-1", name: "read", argsRaw: "{}" },
+      ]),
+    ]);
+    expect(calibrator.scale()).toBe(1);
+
+    // 另一步先合法校准，后被更正为越界 usage，也应撤回回到 1.0
+    calibrator.recordEstimate(1, 2, 100);
+    calibrator.observeCompleted([assistantNode(1, 2, 70)]);
+    expect(calibrator.scale()).toBeLessThan(1);
+    calibrator.observeCompleted([assistantNode(1, 2, 500)]);
+    expect(calibrator.scale()).toBe(1);
+  });
+
   it("结算 usage 被更正时会按新值重新校准", () => {
     const calibrator = createTokenCalibrator();
     calibrator.recordEstimate(1, 1, 100);

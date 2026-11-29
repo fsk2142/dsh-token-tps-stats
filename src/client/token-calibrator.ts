@@ -45,7 +45,7 @@ export function createTokenCalibrator(): TokenCalibrator {
   let factor = 1;
   const estimates = new Map<StreamKey, number>();
   const consumed = new Map<StreamKey, number>();
-  /** 已实际参与 EWMA 的样本；usage 更正时替换同 key 的旧比值。 */
+  /** 已实际参与 EWMA 的样本；usage 更正时替换或撤销同 key 的旧比值。 */
   const samples = new Map<StreamKey, number>();
   let lastNodes: readonly unknown[] | undefined;
   let dirty = false;
@@ -54,6 +54,10 @@ export function createTokenCalibrator(): TokenCalibrator {
     let next = 1;
     for (const ratio of samples.values()) next = next * (1 - EWMA_ALPHA) + ratio * EWMA_ALPHA;
     factor = Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
+  };
+
+  const dropSample = (key: StreamKey): void => {
+    if (samples.delete(key)) recompute();
   };
 
   return {
@@ -67,15 +71,13 @@ export function createTokenCalibrator(): TokenCalibrator {
       // 文本变短是重试/替换：替换旧估算；正常累计增长则更新最大值。
       if (prev !== undefined && rawEstimatedTokens < prev) {
         consumed.delete(key);
-        samples.delete(key);
-        recompute();
+        dropSample(key);
       }
       if (rawEstimatedTokens !== prev) {
         // 结算后估算仍可能被宿主快照更正；同值 actual 需要按新估算重新评估。
         if (prev !== undefined && consumed.has(key)) {
           consumed.delete(key);
-          samples.delete(key);
-          recompute();
+          dropSample(key);
         }
         estimates.set(key, rawEstimatedTokens);
         dirty = true;
@@ -84,8 +86,7 @@ export function createTokenCalibrator(): TokenCalibrator {
           if (oldest !== undefined) {
             estimates.delete(oldest);
             consumed.delete(oldest);
-            samples.delete(oldest);
-            recompute();
+            dropSample(oldest);
           }
         }
       }
@@ -114,10 +115,15 @@ export function createTokenCalibrator(): TokenCalibrator {
         const rawEstimated = estimates.get(key);
         if (rawEstimated === undefined) continue;
         // 结算 outputTokens 包含工具参数；只有纯可见文本/思考步骤才能校准可见文本速率。
+        // 若后续修订快照为同一步补出了 tool-call 块，须撤回此前写入的旧样本。
         if (Array.isArray(node.blocks) && node.blocks.some((block) => {
           if (typeof block !== "object" || block === null) return false;
           return (block as { kind?: unknown }).kind === "tool-call";
-        })) continue;
+        })) {
+          consumed.delete(key);
+          dropSample(key);
+          continue;
+        }
         const actual = countOf(node.usage?.outputTokens);
         if (actual === undefined || consumed.get(key) === actual) continue;
 
@@ -126,14 +132,19 @@ export function createTokenCalibrator(): TokenCalibrator {
           const oldest = consumed.keys().next().value;
           if (oldest !== undefined) {
             consumed.delete(oldest);
-            samples.delete(oldest);
-            recompute();
+            dropSample(oldest);
           }
         }
 
-        if (rawEstimated < MIN_SAMPLE_TOKENS || actual < MIN_SAMPLE_TOKENS) continue;
+        if (rawEstimated < MIN_SAMPLE_TOKENS || actual < MIN_SAMPLE_TOKENS) {
+          dropSample(key);
+          continue;
+        }
         const ratio = actual / rawEstimated;
-        if (ratio < MIN_RATIO_SAMPLE || ratio > MAX_RATIO_SAMPLE) continue;
+        if (ratio < MIN_RATIO_SAMPLE || ratio > MAX_RATIO_SAMPLE) {
+          dropSample(key);
+          continue;
+        }
         samples.set(key, ratio);
         if (samples.size > MAX_CALIBRATED_STEPS) {
           const oldest = samples.keys().next().value;
